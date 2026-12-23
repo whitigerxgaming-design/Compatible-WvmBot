@@ -16,6 +16,7 @@ BASE, DATA, DB = f"{APP}/base.tar.gz", "/srv/vps", f"{APP}/vps.json"
 
 db = json.load(open(DB)) if os.path.exists(DB) else {}
 running = {}   # vps id -> (process, sshx link, start time)
+history = {}   # vps id -> recent CPU values
 locks = {}
 
 def save():
@@ -67,8 +68,8 @@ async def start(i):
     v, home = db[i], f"{DATA}/{i}"
     if time.time() > v["expires"]:
         raise RuntimeError("This VPS has expired.")
-    cmd = ["prlimit", "--nproc=300", "--", "proot", "--kill-on-exit", "--link2symlink",
-           "-0", "-r", f"{home}/root", "-b", "/dev", "-b", "/proc", "-b", "/sys",
+    cmd = ["prlimit", "--nproc=300", "--", "proot", "-0", "-r", f"{home}/root",
+           "-b", "/dev", "-b", "/proc", "-b", "/sys",
            "-b", f"{home}/tmp:/tmp", "-w", "/root",
            "/usr/local/bin/sshx", "--quiet", "--shell", "/bin/bash"]
     env = {"HOME": "/root", "USER": "root", "TERM": "xterm-256color", "LANG": "C.UTF-8",
@@ -90,7 +91,8 @@ async def start(i):
     except TimeoutError:
         pass
     stop(i)
-    raise RuntimeError("sshx did not start: " + seen[-300:])
+    print(f"VPS {i} start failed: {seen[-1000:]}", flush=True)
+    raise RuntimeError("Your VPS could not start. Ask the admin to check the logs.")
 
 def disk_gb(i):
     r = subprocess.run(["du", "-sk", f"{DATA}/{i}"], capture_output=True, text=True)
@@ -103,6 +105,30 @@ def ram_mb(uid):
         except psutil.NoSuchProcess: pass
     return total / 1048576
 
+async def cpu_percent(uid):
+    def total():
+        out = {}
+        for p in procs(uid):
+            try:
+                t = p.cpu_times()
+                out[p.pid] = t.user + t.system
+            except psutil.NoSuchProcess: pass
+        return out
+    a = total()
+    await asyncio.sleep(1)
+    used = sum(t - a[pid] for pid, t in total().items() if pid in a)
+    return min(100.0, 100 * used / (os.cpu_count() or 1))
+
+async def ping():
+    t = time.perf_counter()
+    try:
+        async with asyncio.timeout(2):
+            _, w = await asyncio.open_connection("1.1.1.1", 443)
+        w.close()
+        return f"{(time.perf_counter() - t) * 1000:.0f} ms"
+    except (OSError, TimeoutError):
+        return "n/a"
+
 def bar(used, limit):
     n = min(12, round(12 * used / limit))
     return "■" * n + "□" * (12 - n)
@@ -111,16 +137,24 @@ async def panel(i):
     v = db[i]
     on = i in running and running[i][0].returncode is None
     ram, disk = ram_mb(v["uid"]), await asyncio.to_thread(disk_gb, i)
-    e = discord.Embed(title=f"{NAME} • VPS #{i}", color=0x8BE000 if on else 0xE04040,
-                      description="🟢 ONLINE" if on else "🔴 OFFLINE")
-    e.add_field(name="Usage", inline=False,
-                value=f"```RAM  {bar(ram, RAM_MB)} {ram:.0f}/{RAM_MB} MB\n"
-                      f"DISK {bar(disk, DISK_GB)} {disk:.1f}/{DISK_GB} GB```")
-    e.add_field(name="🐧 System", value="Ubuntu 24.04 • PRoot")
+    cpu, net = await asyncio.gather(cpu_percent(v["uid"]), ping())
+    h = history[i] = (history.get(i, []) + [cpu])[-20:]
+    graph = "".join("▁▂▃▄▅▆▇█"[min(7, int(x / 12.5))] for x in h)
+    e = discord.Embed(title=f"{NAME} • VPS PANEL", color=0x8BE000 if on else 0xE04040,
+                      description=f"### VPS #{i}\n{'🟢 **ONLINE**' if on else '🔴 **OFFLINE**'}\n"
+                      f"```CPU  {bar(cpu, 100)}  {cpu:.1f}%\n"
+                      f"RAM  {bar(ram, RAM_MB)}  {100 * ram / RAM_MB:.1f}%\n"
+                      f"DISK {bar(disk, DISK_GB)}  {100 * disk / DISK_GB:.1f}%\n\n"
+                      f"CPU▸ {graph}```")
+    e.add_field(name="🐧 System", value="`Ubuntu 24.04`")
     e.add_field(name="👤 Owner", value=f"<@{v['owner']}>")
+    e.add_field(name="🖥️ Node", value="`Local`")
+    e.add_field(name="🧠 Memory", value=f"`{ram:.0f} / {RAM_MB} MB`")
+    e.add_field(name="💿 Disk (soft)", value=f"`{disk:.1f} / {DISK_GB} GB`")
+    e.add_field(name="⚙️ CPU", value=f"`{os.cpu_count()} cores (shared)`")
+    e.add_field(name="⏱️ Uptime", value=f"<t:{int(running[i][2])}:R>" if on else "`-`")
     e.add_field(name="📅 Expires", value=f"<t:{int(v['expires'])}:R>")
-    if on:
-        e.add_field(name="⏱ Online since", value=f"<t:{int(running[i][2])}:R>")
+    e.add_field(name="📶 Latency", value=f"Bot `{bot.latency * 1000:.0f} ms` • Net `{net}`")
     view = discord.ui.View(timeout=None)
     for a in ACTIONS:
         view.add_item(Button(a, i))
@@ -218,10 +252,10 @@ async def create(itx: discord.Interaction, user: discord.User, days: app_command
         except Exception as ex:
             del db[i]; save()
             return await itx.followup.send(f"Failed: {ex}")
-    await itx.followup.send(f"Created VPS #{i} for {user.mention}. They can use /vps.")
+    await itx.followup.send(f"Created VPS #{i} for {user.mention}. They can use /manage.")
 
-@bot.tree.command(description="Open your VPS panel")
-async def vps(itx: discord.Interaction, number: int = 0):
+@bot.tree.command(description="Manage your VPS")
+async def manage(itx: discord.Interaction, number: int = 0):
     mine = [i for i, v in db.items() if itx.user.id in (v["owner"], ADMIN)]
     i = str(number) if number else next((x for x in mine if db[x]["owner"] == itx.user.id), None)
     if i not in mine:
