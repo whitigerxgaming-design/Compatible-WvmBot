@@ -17,8 +17,8 @@ Run as root on a VPS or in a container:
 
 ```bash
 apt update && apt install git -y
-git clone https://github.com/whitigerxgaming-design/WvmSshx.git
-cd WvmSshx
+git clone https://github.com/whitigerxgaming-design/Compatible-WvmBot.git
+cd Compatible-WvmBot
 chmod +x install.sh
 ./install.sh
 ```
@@ -52,7 +52,7 @@ Edit `/opt/vpsbot/.env`, then run `vpsbot stop && vpsbot start`.
 | `VPS_DISK_GB` | 8 | Disk limit per VPS |
 | `MAX_VPS` | 10 | Maximum number of VPSs |
 
-To update, run `git -c core.fileMode=false pull && ./install.sh` inside `WvmSshx`, then `vpsbot stop && vpsbot start`. Your `.env` and VPS files are kept.
+To update, run `git -c core.fileMode=false pull && ./install.sh` inside `Compatible-WvmBot`, then `vpsbot stop && vpsbot start`. Your `.env` and VPS files are kept.
 
 ## Limitations
 - These are not real VPSs: no real root, Docker or systemd.
