@@ -1,66 +1,87 @@
 # Wexor VPS Bot
 
-A Discord bot that gives users a private Ubuntu 24.04 environment (PRoot) with a web terminal (sshx). No systemd, LXD, LXC or KVM needed.
+Create and manage VPS environments for your users from Discord, with a browser terminal (SSHX).
+
+## Features
+- Detects which VPS types your server can run: PRoot, Docker, LXC or KVM
+- Ubuntu 20.04, 22.04, 24.04 and Debian 11, 12, 13
+- Control panel with Start, Stop, Restart, Refresh, SSHX, Reinstall and Delete
+- SSHX links are sent only to the VPS owner's DM
+- Owner, main admin and admin roles
 
 ## Requirements
-- Ubuntu or Debian (x86_64 or arm64), run as root (Docker containers work if ptrace is allowed)
-- Internet access
+- Ubuntu or Debian server or container, with root access
+- x86_64 or arm64
 - A Discord bot token and your Discord user ID
 
 ## Discord setup
-1. Create an application at https://discord.com/developers/applications and copy the token from the **Bot** page.
-2. Invite the bot with the `bot` and `applications.commands` scopes.
-3. Enable Developer Mode in Discord, then right-click your name and choose **Copy User ID**.
+1. Create a bot in the [Developer Portal](https://discord.com/developers/applications).
+2. On the **Bot** page, turn on **Message Content Intent** and copy the token.
+3. Invite the bot to your server with permission to view channels, send messages and embed links.
 
 ## Install
-Run as root on a VPS or in a container:
-
 ```bash
 apt update && apt install git -y
-git clone https://github.com/whitigerxgaming-design/Compatible-WvmBot.git
-cd Compatible-WvmBot
+git clone https://github.com/whitigerxgaming-design/WvmSshx.git
+cd WvmSshx
 chmod +x install.sh
 ./install.sh
 ```
 
-On a VPS with systemd, the bot starts by itself after a reboot. In a container without systemd, run `vpsbot start` after a restart.
+## Update
+```bash
+cd WvmSshx
+git -c core.fileMode=false pull
+./install.sh
+```
 
 ## Manage the bot
 | Command | Action |
 |---|---|
 | `vpsbot start` | Start or restart the bot |
 | `vpsbot stop` | Stop the bot |
-| `vpsbot logs` | Follow the logs |
+| `vpsbot logs` | Show the logs |
 
-## Discord commands
-| Command | Who | Action |
+## User commands
+| Command | Action |
+|---|---|
+| `$help` | Show commands |
+| `$manage [number]` | Open your VPS panel |
+| `$myvps` | List your VPSs |
+| `$ping` | Bot latency |
+| `$uptime` | Host uptime |
+
+## Admin commands
+| Command | Action |
+|---|---|
+| `$create <ramGB> <cpu> <diskGB> @user [days]` | Create a VPS (default 30 days) |
+| `$manage @user` | Open a user's VPS panel |
+| `$list` | List all VPSs |
+| `$node` | Free slots and supported types |
+| `$extend <number> <days>` | Add time |
+| `$delete <number>` | Delete a VPS immediately, without confirmation |
+| `$admins` | List admins |
+
+## Roles
+| Command | Who can use it | Result |
 |---|---|---|
-| `/create user days` | Admin | Give a user a VPS (default 30 days) |
-| `/vps number` | Owner or admin | Open the control panel |
-
-Panel buttons: Start, Stop, Restart, Refresh, SSHX, Reinstall (erases files) and Delete (admin only).
+| `$add-admin @user` | Owner | Makes a main admin |
+| `$admin-add @user` | Owner, main admin | Makes an admin |
+| `$admin-remove @user` | Owner, main admin | Removes an admin (only the owner can remove a main admin) |
 
 ## Settings
-Edit `/opt/vpsbot/.env`, then run `vpsbot stop && vpsbot start`.
+Edit `/opt/vpsbot/.env`, then run `vpsbot start`.
 
-| Name | Default | Meaning |
-|---|---|---|
-| `DISCORD_TOKEN` | required | Bot token |
-| `MAIN_ADMIN_ID` | required | Your user ID |
-| `BOT_NAME` | Wexor | Name shown on the panel |
-| `VPS_RAM_MB` | 1024 | RAM limit per VPS |
-| `VPS_DISK_GB` | 8 | Disk limit per VPS |
-| `MAX_VPS` | 10 | Maximum number of VPSs |
+| Name | Meaning |
+|---|---|
+| `DISCORD_TOKEN` | Bot token |
+| `MAIN_ADMIN_ID` | Owner's user ID |
+| `BOT_NAME` | Name shown in messages |
+| `NODE_SLOTS` | Maximum number of VPSs (default 100) |
 
-To update, run `git -c core.fileMode=false pull && ./install.sh` inside `Compatible-WvmBot`, then `vpsbot stop && vpsbot start`. Your `.env` and VPS files are kept.
-
-## Limitations
-- These are not real VPSs: no real root, Docker or systemd.
-- Isolation is basic. Users share the network and kernel and can see the process list, so only give access to people you trust.
-- RAM and disk limits are checked about every 30 seconds. CPU is not limited.
-- Never share your bot token or sshx links.
-- Check that your hosting provider allows sharing shells.
-
-## Files
-- Bot: `/opt/vpsbot/`
-- VPS data: `/srv/vps/`
+## Notes
+- PRoot environments are not full virtual machines. They have no real root, Docker or systemd, and share the host network. Only give access to people you trust.
+- Docker and PRoot disk limits are soft. PRoot RAM limits are also soft.
+- After the bot restarts, VPSs are stopped. Users can press **Start**.
+- Never share your bot token or SSHX links.
+- Check that your hosting provider allows you to share servers.
