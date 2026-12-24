@@ -22,15 +22,15 @@ Create and manage VPS environments for your users from Discord, with a browser t
 ## Install
 ```bash
 apt update && apt install git -y
-git clone https://github.com/whitigerxgaming-design/WvmSshx.git
-cd WvmSshx
+git clone https://github.com/whitigerxgaming-design/Compatible-WvmBot.git
+cd Compatible-WvmBot
 chmod +x install.sh
 ./install.sh
 ```
 
 ## Update
 ```bash
-cd WvmSshx
+cd Compatible-WvmBot
 git -c core.fileMode=false pull
 ./install.sh
 ```
