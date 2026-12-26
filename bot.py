@@ -236,7 +236,7 @@ def proc_dir(i):
     return f"{DATA}/proc-{db[i]['host']}"
 
 def write_proc(i, used=0):
-    """RAM and CPU files that Docker/PRoot VPSs see as /proc/meminfo and /proc/cpuinfo."""
+    """RAM and CPU files that the VPS sees as /proc/meminfo and /proc/cpuinfo."""
     ram, cpu, _ = spec(db[i])
     folder = proc_dir(i)
     os.makedirs(folder, exist_ok=True)
@@ -322,12 +322,27 @@ async def install_fakes(i):
     except Exception as ex:
         print(f"fake install failed for VPS {i}: {ex!r}", flush=True)
 
+async def ensure_fake_mounts(i):
+    """LXC cannot shim /proc, so bind the fake files over the real ones."""
+    v = db.get(i)
+    if not v or kind(v) != "lxc":
+        return
+    host = v["host"]
+    for src, dst in write_proc(i):
+        dev = "fake-" + os.path.basename(dst)
+        await sh("lxc", "config", "device", "remove", host, dev)
+        rc, out = await sh("lxc", "config", "device", "add", host, dev, "disk",
+                           f"source={src}", f"path={dst}")
+        if rc:
+            print(f"fake mount {dst} failed on VPS {i}: {out[-200:]}", flush=True)
+
 async def refresh_fake(i):
     """Apply spec changes to a live VPS immediately."""
     if i not in db:
         return
     write_proc(i)
     if online(i):
+        await ensure_fake_mounts(i)
         await install_fakes(i)
 
 async def add_neofetch(i):
@@ -444,6 +459,8 @@ async def build(i):
         await must("lxc", "launch", image, host, "-c", f"limits.cpu={cpu}",
                    "-c", f"limits.memory={ram}MiB", "-d", f"root,size={disk}GiB", *extra)
         await wait_ready(host)
+        if t != "kvm":
+            await ensure_fake_mounts(i)
         await must("lxc", "file", "push", "-p", "--mode=0755", sshx, f"{host}/usr/local/bin/sshx")
         await must("lxc", "file", "push", "-p", CERT, f"{host}{CERT}")
 
@@ -502,8 +519,11 @@ async def start(i):
         await must("docker", "start", host)
         cmd = ["docker", "exec", "-e", "HOME=/root", "-e", "TERM=xterm-256color", host, *run]
     else:
+        write_proc(i)
         await must("lxc", "start", host)
         await wait_ready(host)
+        if t != "kvm":
+            await ensure_fake_mounts(i)
         for _ in range(45):      # a new VPS needs a moment before DNS works
             if (await sh("lxc", "exec", host, "--", "getent", "ahosts", "sshx.io", timeout=10))[0] == 0:
                 break
@@ -822,7 +842,7 @@ async def create(ctx, ram: int, cpu: int, disk: int, user: discord.User):
     if len(db) >= SLOTS:
         return await ctx.send("No free slots.")
     ram, cpu = min(ram, 1048576), min(cpu, 256)
-    fits = disk >= 10 and ram * 1024**3 < psutil.virtual_memory().total
+    fits = disk >= 10
     types = [t for t in await detect() if t != "kvm" or fits]
     if not types:
         return await ctx.send("This server can't run any VPS type.")
