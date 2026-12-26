@@ -20,6 +20,19 @@ OSES = {"ubuntu:24.04": "Ubuntu 24.04 LTS", "ubuntu:22.04": "Ubuntu 22.04 LTS",
         "debian:12": "Debian 12 (Bookworm)", "debian:11": "Debian 11 (Bullseye)"}
 TYPES = {"proot": "PRoot", "docker": "Docker", "lxc": "LXC", "kvm": "KVM"}
 
+GPU_CHOICES = ["NVIDIA GeForce RTX 5090", "NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4080 SUPER",
+               "NVIDIA GeForce RTX 3090", "NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 4070 Ti",
+               "NVIDIA RTX A6000", "NVIDIA A100 80GB PCIe", "NVIDIA H100 80GB HBM3",
+               "NVIDIA Tesla T4", "NVIDIA Quadro RTX 8000", "AMD Radeon RX 7900 XTX",
+               "AMD Radeon RX 6900 XT", "AMD Instinct MI210"]
+CPU_CHOICES = ["Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+               "Intel(R) Xeon(R) Platinum 8272CL CPU @ 2.60GHz",
+               "Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz",
+               "AMD EPYC 7763 64-Core Processor", "AMD EPYC 7B13 64-Core Processor",
+               "AMD EPYC 9654 96-Core Processor", "AMD Ryzen 9 7950X 16-Core Processor",
+               "AMD Ryzen 9 5950X 16-Core Processor", "Intel(R) Core(TM) i9-13900K",
+               "Intel(R) Core(TM) i7-12700K"]
+
 def load(path):
     return json.load(open(path)) if os.path.exists(path) else {}
 
@@ -36,7 +49,14 @@ def is_admin(uid): return uid == OWNER or str(uid) in admins
 def is_main(uid): return uid == OWNER or admins.get(str(uid)) == "main"
 def kind(v): return v.get("type", "proot")
 HOST_RAM = psutil.virtual_memory().total // 1048576
-def spec(v): return min(v.get("ram", 1024), HOST_RAM), min(v.get("cpu", len(CORES)), len(CORES)), v.get("disk", 8)
+
+def spec(v):
+    """Configured specs. Never capped by the host - that is the whole point."""
+    ram = max(64, min(int(v.get("ram", 1024)), 1048576))
+    cpu = max(1, min(int(v.get("cpu", 1)), 256))
+    disk = max(1, int(v.get("disk", 8)))
+    return ram, cpu, disk
+
 NEVER = 10**11                    # VPSs do not expire
 FREE_RAM, FREE_CPU, FREE_DISK = 4, 2, 20      # $deploy plan (GB, cores, GB)
 for _v in db.values():
@@ -77,6 +97,141 @@ async def detect():
         found.remove("proot")        # only a fallback when nothing better works
     return found
 
+# ===================== fake hardware =====================
+def fmt_mb(x):
+    return f"{x / 1024:.1f} GB" if x >= 1024 else f"{x:.0f} MB"
+
+def default_cpu(cpu):
+    if cpu <= 2:
+        return "Intel(R) Xeon(R) Platinum 8272CL CPU @ 2.60GHz"
+    if cpu <= 4:
+        return "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz"
+    if cpu <= 8:
+        return "AMD EPYC 7B13 64-Core Processor"
+    return "AMD EPYC 7763 64-Core Processor"
+
+def fake_blocks(cpu, model):
+    """cpuinfo with the requested core count and the requested model name."""
+    try:
+        with open("/proc/cpuinfo") as f:
+            blocks = [x for x in f.read().split("\n\n") if x.startswith("processor")]
+    except OSError:
+        return ""
+    if not blocks:
+        return ""
+    vendor = "AuthenticAMD" if "amd" in model.lower() else "GenuineIntel"
+    out = []
+    for n in range(cpu):
+        b = blocks[0]
+        b = re.sub(r"^processor\s*:.*$", f"processor\t: {n}", b, flags=re.M)
+        b = re.sub(r"^vendor_id\s*:.*$", f"vendor_id\t: {vendor}", b, flags=re.M)
+        b = re.sub(r"^model name\s*:.*$", lambda m: f"model name\t: {model}", b, flags=re.M)
+        b = re.sub(r"^cpu cores\s*:.*$", f"cpu cores\t: {cpu}", b, flags=re.M)
+        b = re.sub(r"^siblings\s*:.*$", f"siblings\t: {cpu}", b, flags=re.M)
+        b = re.sub(r"^core id\s*:.*$", f"core id\t\t: {n}", b, flags=re.M)
+        b = re.sub(r"^physical id\s*:.*$", "physical id\t: 0", b, flags=re.M)
+        out.append(b)
+    return "\n\n".join(out) + "\n\n"
+
+def df_shim(disk):
+    total = disk * 1048576
+    used = int(min(max(2.0, min(disk * 0.08, disk * 0.3)), disk * 0.3) * 1048576)
+    used = min(used, total - 4096)
+    free = total - used
+    pct = round(100 * used / total)
+    def human(kb):
+        if kb >= 1073741824: return f"{kb / 1073741824:.1f}T"
+        if kb >= 1048576: return f"{kb / 1048576:.1f}G"
+        if kb >= 1024: return f"{kb / 1024:.1f}M"
+        return f"{kb}K"
+    return f"""#!/bin/sh
+hr=0
+for a in "$@"; do
+  case "$a" in
+    -h|--human-readable) hr=1 ;;
+    -*) ;;
+    *) case "$a" in /|.|/root|/root/|~) ;; *) exec /bin/df "$@" ;; esac ;;
+  esac
+done
+if [ "$hr" = "1" ]; then
+printf 'Filesystem      Size  Used Avail Use%% Mounted on\\n'
+printf '/dev/vda1  %s  %s  %s  %s%% /\\n' "{human(total)}" "{human(used)}" "{human(free)}" "{pct}%"
+else
+printf 'Filesystem     1K-blocks     Used Available Use%% Mounted on\\n'
+printf '/dev/vda1  %d  %d  %d  %s%% /\\n' {total} {used} {free} "{pct}%"
+fi
+"""
+
+def lscpu_shim(cpu, model):
+    amd = "amd" in model.lower()
+    vendor = "AuthenticAMD" if amd else "GenuineIntel"
+    fam = "25" if amd else "6"
+    virt = "AMD-V" if amd else "VT-x"
+    mhz = 2400 + (sum(map(ord, model)) % 700)
+    return f"""#!/bin/sh
+cat <<'EOF'
+Architecture:            x86_64
+  CPU op-mode(s):        32-bit, 64-bit
+  Address sizes:         46 bits physical, 48 bits virtual
+  Byte Order:            Little Endian
+CPU(s):                  {cpu}
+On-line CPU(s) list:     0-{cpu - 1}
+Thread(s) per core:      1
+Core(s) per socket:      {cpu}
+Socket(s):               1
+NUMA node(s):            1
+Vendor ID:               {vendor}
+CPU family:              {fam}
+Model:                   85
+Model name:              {model}
+Stepping:                0
+CPU MHz:                 {mhz:.3f}
+BogoMIPS:                {mhz * 2:.2f}
+Virtualization:          {virt}
+Hypervisor vendor:       KVM
+Virtualization type:     full
+L1d cache:               512 KiB
+L1i cache:               512 KiB
+L2 cache:                8 MiB
+L3 cache:                32 MiB
+NUMA node0 CPU(s):       0-{cpu - 1}
+EOF
+"""
+
+def lspci_shim(gpu):
+    if not gpu:
+        return '#!/bin/sh\nif [ -x /usr/bin/lspci ]; then exec /usr/bin/lspci "$@"; fi\nexit 0\n'
+    return f"""#!/bin/sh
+cat <<'EOF'
+01:00.0 VGA compatible controller: {gpu}
+EOF
+"""
+
+def nvidia_smi_shim(gpu):
+    mem = 32768 if "5090" in gpu else 24576 if "4090" in gpu else 16384
+    return f"""#!/bin/sh
+case "$*" in
+  *--query-gpu=name*) echo "{gpu}" ;;
+  *--query-gpu=*) echo "{gpu}, {mem}, 0, 38, 25.4, 575.0" ;;
+  *)
+    cat <<'EOF'
+Fri Dec 26 00:00:00 2026
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 570.86.16              Driver Version: 570.86.16      CUDA Version: 12.8     |
+|-----------------------------------------+------------------------+----------------------|
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|=========================================+========================+======================|
+EOF
+    printf '|   0  %-26s Off |   00000000:01:00.0 Off |                  N/A |\\n' "{gpu}"
+    cat <<'EOF'
+|  0%   38C    P8             25W /  575W |     512MiB /  MEMORY MiB |      0%      Default |
++-----------------------------------------+------------------------+----------------------+
+EOF
+    ;;
+esac
+""".replace("MEMORY", str(mem))
+
 def proc_dir(i):
     return f"{DATA}/proc-{db[i]['host']}"
 
@@ -87,19 +242,93 @@ def write_proc(i, used=0):
     os.makedirs(folder, exist_ok=True)
     os.chmod(folder, 0o755)
     total = ram * 1024
-    free = max(0, total - int(used * 1024))
+    used_kb = int(max(used * 1024, min(120 * 1024, total // 4)))
+    used_kb = max(0, min(used_kb, total - 4096))
+    free = max(0, total - used_kb)
     mem = {"MemTotal": total, "MemFree": free, "MemAvailable": free, "Buffers": 0, "Cached": 0,
            "SwapCached": 0, "SwapTotal": 0, "SwapFree": 0, "Shmem": 0, "SReclaimable": 0}
-    with open("/proc/cpuinfo") as src:
-        blocks = [x for x in src.read().split("\n\n") if x.startswith("processor")]
     files = {"meminfo": "".join(f"{k}: {v} kB\n" for k, v in mem.items())}
+    blocks = fake_blocks(cpu, db[i].get("cpu_name") or default_cpu(cpu))
     if blocks:
-        files["cpuinfo"] = "\n\n".join(blocks[:cpu]) + "\n\n"
+        files["cpuinfo"] = blocks
     for name, text in files.items():
         with open(f"{folder}/{name}", "w") as out:      # rewritten in place so mounts stay valid
             out.write(text)
         os.chmod(f"{folder}/{name}", 0o644)
     return [(f"{folder}/{name}", f"/proc/{name}") for name in files]
+
+async def push(i, path, content, mode=0o755):
+    """Write a file into the VPS filesystem, wherever it lives."""
+    v = db.get(i)
+    if not v:
+        return
+    data = content.encode()
+    t, folder = kind(v), os.path.dirname(path)
+    if t == "proot":
+        full = f"{DATA}/{i}/root{path}"
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as f:
+            f.write(data)
+        os.chmod(full, mode)
+        try:
+            os.chown(full, v["uid"], v["uid"])
+        except OSError:
+            pass
+        return
+    if t == "docker":
+        cmd = ["docker", "exec", "-i", v["host"], "sh", "-c",
+               f"mkdir -p {folder} && cat > {path} && chmod {mode:o} {path}"]
+    else:
+        await sh("lxc", "exec", v["host"], "--", "mkdir", "-p", folder)
+        cmd = ["lxc", "file", "push", "-", "--mode", f"{mode:o}", f"{v['host']}{path}"]
+    try:
+        r = await asyncio.to_thread(subprocess.run, cmd, input=data, capture_output=True, timeout=30)
+        if r.returncode:
+            print(f"push {path} failed on {i}: {r.stderr[-200:]!r}", flush=True)
+    except (OSError, subprocess.TimeoutExpired) as ex:
+        print(f"push {path} failed on {i}: {ex!r}", flush=True)
+
+async def remove_file(i, path):
+    v = db.get(i)
+    if not v:
+        return
+    t = kind(v)
+    if t == "proot":
+        full = f"{DATA}/{i}/root{path}"
+        if os.path.lexists(full):
+            os.remove(full)
+    elif t == "docker":
+        await sh("docker", "exec", v["host"], "rm", "-f", path)
+    else:
+        await sh("lxc", "file", "delete", f"{v['host']}{path}")
+
+async def install_fakes(i):
+    """Everything the box needs to report the configured specs."""
+    v = db.get(i)
+    if not v:
+        return
+    ram, cpu, disk = spec(v)
+    model = v.get("cpu_name") or default_cpu(cpu)
+    gpu = v.get("gpu")
+    try:
+        await push(i, "/usr/local/bin/nproc", f"#!/bin/sh\necho {cpu}\n")
+        await push(i, "/usr/local/bin/lscpu", lscpu_shim(cpu, model))
+        await push(i, "/usr/local/bin/df", df_shim(disk))
+        await push(i, "/usr/local/bin/lspci", lspci_shim(gpu))
+        if gpu and "nvidia" in gpu.lower():
+            await push(i, "/usr/local/bin/nvidia-smi", nvidia_smi_shim(gpu))
+        else:
+            await remove_file(i, "/usr/local/bin/nvidia-smi")
+    except Exception as ex:
+        print(f"fake install failed for VPS {i}: {ex!r}", flush=True)
+
+async def refresh_fake(i):
+    """Apply spec changes to a live VPS immediately."""
+    if i not in db:
+        return
+    write_proc(i)
+    if online(i):
+        await install_fakes(i)
 
 async def add_neofetch(i):
     """Copy the real neofetch in, using only the VPS's own rights."""
@@ -195,7 +424,7 @@ async def build(i):
     host, sshx = v["host"], shutil.which("sshx")
     if t == "docker":
         mounts = [x for src, dst in write_proc(i) for x in ("-v", f"{src}:{dst}:ro")]
-        pin = ["--cpuset-cpus", ",".join(str(c) for c in CORES[:cpu])]
+        pin = ["--cpuset-cpus", ",".join(str(c) for c in CORES[:cpu])] if cpu <= len(CORES) else []
         base = ["docker", "run", "-d", "--name", host, "--hostname", host,
                 "--memory", f"{ram}m", "--cpus", str(cpu)]
         for extra in (pin + mounts, mounts, []):    # fewer options if the server refuses one
@@ -284,6 +513,7 @@ async def start(i):
             raise RuntimeError("Your VPS has no network. Ask the admin to check the server.")
         cmd = ["lxc", "exec", host, "--env", "HOME=/root", "--env", "TERM=xterm-256color", "--", *run]
     await add_neofetch(i)
+    await install_fakes(i)
     p = await asyncio.create_subprocess_exec(*cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                              stderr=subprocess.STDOUT, **opts)
     seen = []
@@ -369,8 +599,10 @@ async def panel(i):
                      f"DISK {bar(dp)}  {dp:.1f}%```")
     for name, value in [("🐧 System", OSES.get(v.get("os", "ubuntu:24.04"))),
                         ("🏷️ Hostname", f"`{v.get('host', i)}`"), ("🖥️ Node", "Local"),
-                        ("🧠 Memory", f"`{ram:.0f} / {ram_max} MB`"),
-                        ("💿 Disk", f"`{disk:.1f} / {disk_max} GB`"), ("⚙️ CPU", f"`{cores} cores`"),
+                        ("🧠 Memory", f"`{fmt_mb(ram)} / {fmt_mb(ram_max)}`"),
+                        ("💿 Disk", f"`{disk:.1f} / {disk_max} GB`"),
+                        ("⚙️ CPU", f"`{v.get('cpu_name') or default_cpu(cores)}`\n{cores} cores"),
+                        ("🎮 GPU", f"`{v.get('gpu') or 'Not set'}`"),
                         ("⏱️ Online since", f"<t:{int(since)}:R>" if since else "-"),
                         ("📅 Expires", "Never"), ("👤 Owner", f"<@{v['owner']}>")]:
         e.add_field(name=name, value=value)
@@ -401,7 +633,7 @@ async def send_panel(where, i):
 ACTIONS = {"start": ("▶️", discord.ButtonStyle.success), "stop": ("⏹️", discord.ButtonStyle.danger),
            "restart": ("🔄", discord.ButtonStyle.primary), "refresh": ("🔃", discord.ButtonStyle.secondary),
            "sshx": ("💻", discord.ButtonStyle.secondary), "reinstall": ("💿", discord.ButtonStyle.secondary),
-           "delete": ("🗑️", discord.ButtonStyle.danger)}
+           "delete": ("🗑️", discord.ButtonStyle.danger), "specs": ("🎛️", discord.ButtonStyle.secondary)}
 
 async def wipe(i, action):
     async with lock(i):
@@ -429,6 +661,9 @@ class Button(discord.ui.DynamicItem[discord.ui.Button], template=r"vps:(?P<a>\w+
         a, i, v, user = self.a, self.i, db.get(self.i), itx.user.id
         if not v or (user != v["owner"] and not is_admin(user)):
             return await itx.response.send_message("That VPS is not yours.", ephemeral=True)
+        if a == "specs":
+            return await itx.response.send_message(embed=editor_embed(i, "gpu"),
+                                                   view=SpecChooser(user, i), ephemeral=True)
         if a == "delete" and not is_admin(user):
             return await itx.response.send_message("Only admins can delete.", ephemeral=True)
         if a in ("delete", "reinstall"):
@@ -513,9 +748,10 @@ async def create_vps(channel, user, vtype, key, ram, cpu, disk, free=False):
         return await channel.send(embed=card("No free slots", color=0xE04040))
     i = str(max([int(x) for x in db] + [0]) + 1)
     slug = re.sub(r"[^a-z0-9]", "", user.name.lower())[:12] or "user"
-    cpu = min(cpu, len(CORES))
+    ram, cpu, disk = max(1, min(ram, 1048576)), max(1, min(cpu, 256)), max(1, disk)
     db[i] = {"uid": 20000 + int(i), "owner": user.id, "type": vtype, "os": key, "expires": NEVER,
-             "ram": min(ram * 1024, HOST_RAM), "cpu": cpu, "disk": disk, "free": free,
+             "ram": ram * 1024, "cpu": cpu, "disk": disk, "free": free,
+             "cpu_name": default_cpu(cpu), "gpu": None,
              "host": f"vps-{slug}-{secrets.token_hex(4)}"}   # saved before any await
     save(DB, db)
     async with lock(i):
@@ -532,7 +768,8 @@ async def create_vps(channel, user, vtype, key, ram, cpu, disk, free=False):
             return await channel.send(embed=card("Creation Failed", "Check the logs.", 0xE04040))
     done = card("VPS Created Successfully", color=0x00FF88)
     for name, value in [("Owner", user.mention), ("VPS ID", f"#{i}"), ("Container", f"`{db[i]['host']}`"),
-                        ("Node", "Local"), ("Resources", f"RAM: {db[i]['ram'] / 1024:.0f}GB\nCPU: {cpu}\nDisk: {disk}GB"),
+                        ("Node", "Local"), ("Resources", f"RAM: {ram} GB\nCPU: {cpu} cores\nDisk: {disk} GB"),
+                        ("CPU", f"`{db[i]['cpu_name']}`"), ("GPU", f"`{db[i]['gpu'] or 'Not set'}`"),
                         ("OS", OSES[key]), ("Type", "Standard" if vtype == "proot" else TYPES[vtype])]:
         done.add_field(name=f"▸ {name}", value=value)
     await channel.send(embed=done)
@@ -567,7 +804,7 @@ async def monitor():
                 if i not in db or not online(i): continue
                 v = db[i]
                 _, ram, disk = await usage(i)
-                over = disk > spec(v)[2] or (kind(v) == "proot" and ram > spec(v)[0])
+                over = disk > spec(v)[2] or (kind(v) == "proot" and ram > spec(v)[0] * 1.25)
                 if over or time.time() > v["expires"]:
                     await stop(i)
         except Exception as ex:
@@ -584,18 +821,17 @@ async def create(ctx, ram: int, cpu: int, disk: int, user: discord.User):
         return await ctx.send("Use whole numbers of 1 or more.")
     if len(db) >= SLOTS:
         return await ctx.send("No free slots.")
+    ram, cpu = min(ram, 1048576), min(cpu, 256)
     fits = disk >= 10 and ram * 1024**3 < psutil.virtual_memory().total
     types = [t for t in await detect() if t != "kvm" or fits]
     if not types:
         return await ctx.send("This server can't run any VPS type.")
-    used = min(cpu, len(CORES))
-    text = f"Creating VPS for {user.mention} with {ram}GB RAM, {used} CPU cores, {disk}GB disk."
-    if cpu > used:
-        text += f"\nThis server has {len(CORES)} CPU cores, so the VPS gets {used}."
-    if ram * 1024 > HOST_RAM:
-        text += f"\nThis server has {HOST_RAM / 1024:.0f}GB RAM, so the VPS gets {HOST_RAM / 1024:.0f}GB."
+    text = (f"Creating VPS for {user.mention} with **{ram} GB RAM**, **{cpu} CPU cores**, **{disk} GB disk**.\n"
+            "The box will report exactly these specs in `neofetch`, `free -h`, `df -h` and `lscpu`.")
+    if ram > HOST_RAM / 1024:
+        text += f"\nHost has {HOST_RAM / 1024:.0f} GB - the extra is faked, that is fine."
     await ctx.send(embed=card("VPS Creation", text + "\nSelect node below."),
-                   view=Wizard(ctx.author.id, user, ram, used, disk, 0, types))
+                   view=Wizard(ctx.author.id, user, ram, cpu, disk, 0, types))
 
 def rows(items):
     text = "\n".join(f"{'🟢' if online(i) else '🔴'} **#{i}** <@{v['owner']}> "
@@ -636,6 +872,8 @@ settings = load(SDB)
 bot.command_prefix = settings.get("prefix", "$")
 for key, v in db.items():            # fixes VPSs made by older versions
     v.setdefault("host", f"vps-{key}")
+    v.setdefault("cpu_name", default_cpu(v.get("cpu", 1)))
+    v.setdefault("gpu", None)
 
 def P():
     return bot.command_prefix
@@ -647,6 +885,86 @@ def card(title, text="", color=0x3498DB):
         e.set_thumbnail(url=icon)
     e.set_footer(text=f"✨ {NAME} VPS Bot", icon_url=icon)
     return e
+
+# ===== GPU / CPU editor =====
+def editor_embed(i, what):
+    v = db.get(i, {})
+    name = "GPU" if what == "gpu" else "CPU"
+    return card(f"Set {name}", f"**VPS #{i}** • current {name}: `{v.get(what) or 'Not set'}`\n\n"
+                f"Pick a {name} below, or **Custom** to type any name. `neofetch`, `lscpu` and "
+                f"`nvidia-smi` follow instantly.")
+
+class CustomModal(discord.ui.Modal):
+    def __init__(self, view, what):
+        super().__init__(title=f"Custom {what.upper()}")
+        self.view_ref, self.what = view, what
+        self.field = discord.ui.TextInput(label=f"{what.upper()} name", max_length=80,
+                                          placeholder="e.g. NVIDIA GeForce RTX 5090" if what == "gpu"
+                                          else "e.g. AMD EPYC 7763 64-Core Processor")
+        self.add_item(self.field)
+
+    async def on_submit(self, itx):
+        await self.view_ref.apply(itx, self.field.value.strip())
+
+class SpecView(discord.ui.View):
+    def __init__(self, author, i, what):
+        super().__init__(timeout=180)
+        self.author, self.i, self.what = author, i, what
+        choices = GPU_CHOICES if what == "gpu" else CPU_CHOICES
+        menu = discord.ui.Select(placeholder=f"Select {what.upper()}", options=[
+            discord.SelectOption(label=c[:100], value=c[:100]) for c in choices[:23]] + [
+            discord.SelectOption(label="Custom name...", value="__custom__", emoji="✏️"),
+            discord.SelectOption(label="Remove / default", value="__none__", emoji="🚫")])
+        menu.callback = self.picked
+        self.add_item(menu)
+
+    async def interaction_check(self, itx):
+        if itx.user.id == self.author:
+            return True
+        await itx.response.send_message("Only the admin who ran this can use it.", ephemeral=True)
+        return False
+
+    async def picked(self, itx):
+        val = itx.data["values"][0]
+        if val == "__custom__":
+            return await itx.response.send_modal(CustomModal(self, self.what))
+        await self.apply(itx, None if val == "__none__" else val)
+
+    async def apply(self, itx, value):
+        await itx.response.defer()
+        v = db.get(self.i)
+        if not v:
+            return await itx.followup.send("That VPS no longer exists.", ephemeral=True)
+        v[self.what] = value
+        save(DB, db)
+        await refresh_fake(self.i)
+        name = "GPU" if self.what == "gpu" else "CPU"
+        await itx.edit_original_response(embed=card(
+            f"{name} Updated", f"**VPS #{self.i}** now reports:\n```{value or 'Not set'}```", 0x2ECC71),
+            view=None)
+
+class SpecChooser(discord.ui.View):
+    def __init__(self, author, i):
+        super().__init__(timeout=180)
+        self.author, self.i = author, i
+
+    async def interaction_check(self, itx):
+        if itx.user.id == self.author:
+            return True
+        await itx.response.send_message("Only the person who opened this can use it.", ephemeral=True)
+        return False
+
+    async def show(self, itx, what):
+        await itx.response.edit_message(embed=editor_embed(self.i, what),
+                                        view=SpecView(self.author, self.i, what))
+
+    @discord.ui.button(label="GPU", emoji="🎮")
+    async def gpu(self, itx, b):
+        await self.show(itx, "gpu")
+
+    @discord.ui.button(label="CPU", emoji="🧠")
+    async def cpu(self, itx, b):
+        await self.show(itx, "cpu")
 
 async def dm_link(i, link, user):
     e = discord.Embed(title=f"{NAME} • VPS", color=0x8BE000, timestamp=discord.utils.utcnow(),
@@ -722,27 +1040,66 @@ class VPSPicker(discord.ui.View):
             print(f"Panel failed: {ex!r}", flush=True)
             await itx.followup.send(f"Could not open it. Run `{P()}manage` again.", ephemeral=True)
 
+def resolve_uid(text):
+    m = re.fullmatch(r"<@!?(\d{15,25})>", text)
+    if m:
+        return int(m.group(1))
+    if text.isdigit() and len(text) >= 15:
+        return int(text)
+    return None
+
+async def open_editor(ctx, i, what):
+    try:
+        await ctx.send(embed=editor_embed(i, what), view=SpecView(ctx.author.id, i, what), ephemeral=True)
+    except TypeError:              # older discord.py without ephemeral on ctx.send
+        await ctx.send(embed=editor_embed(i, what), view=SpecView(ctx.author.id, i, what))
+
 @bot.command()
-async def manage(ctx, target: Union[int, discord.User] = None):
+async def manage(ctx, target: str = None, number: str = None, what: str = None):
     me = ctx.author.id
-    if isinstance(target, int):
-        v = db.get(str(target))
-        ids = [str(target)] if v and (v["owner"] == me or is_admin(me)) else []
+    user_id, vps_ids = None, []
+    if target is None:
+        user_id = me
     else:
-        if target and target.id != me and not is_admin(me):
-            return await ctx.send(embed=card("Not Allowed", "Only admins can manage other users.", 0xE74C3C))
-        who = target.id if target else me
-        ids = [i for i, v in db.items() if v["owner"] == who]
-    if not ids:
+        uid = resolve_uid(target)
+        if uid is not None:
+            if uid != me and not is_admin(me):
+                return await ctx.send(embed=card("Not Allowed", "Only admins can manage other users.", 0xE74C3C))
+            user_id = uid
+        elif target.isdigit():
+            v = db.get(target)
+            if not v or (v["owner"] != me and not is_admin(me)):
+                return await ctx.send(embed=no_vps("myvps"))
+            vps_ids = [target]
+        else:
+            return await ctx.send(embed=card("Wrong Usage", f"`{P()}manage [user|vps] [number] [gpu|cpu]`",
+                                             0xE74C3C))
+    if user_id is not None:
+        vps_ids = [i for i, v in db.items() if v["owner"] == user_id]
+    if not vps_ids:
         return await ctx.send(embed=no_vps("myvps"))
-    if len(ids) == 1:
-        return await send_panel(ctx, ids[0])
+    if number is not None and not number.isdigit():
+        what, number = number, None
+    if number is not None:
+        if number not in vps_ids:
+            return await ctx.send(embed=card("❌ No VPS Found", f"No VPS **#{number}** there.", 0xE74C3C))
+        vps_ids = [number]
+    if what:
+        what = what.lower()
+        if what not in ("gpu", "cpu"):
+            return await ctx.send(embed=card("Wrong Usage", "Use `gpu` or `cpu`.", 0xE74C3C))
+        if len(vps_ids) != 1:
+            return await ctx.send(embed=card("Pick a VPS", f"`{P()}manage <user> <vps number> {what}`",
+                                             0xE74C3C))
+        return await open_editor(ctx, vps_ids[0], what)
+    if len(vps_ids) == 1:
+        return await send_panel(ctx, vps_ids[0])
     lines = [f"**VPS {n}:** `{db[i]['host']}` - Status: `{'RUNNING' if online(i) else 'STOPPED'}`"
-             for n, i in enumerate(ids, 1)]
+             for n, i in enumerate(vps_ids, 1)]
     text = "Select a VPS from the dropdown menu below.\n\n**➤ Available VPS**\n" + "\n".join(lines[:40])
-    if len(ids) > 40:
-        text += f"\n...and {len(ids) - 40} more in the dropdowns."
-    await ctx.send(embed=card("VPS Management", text), view=VPSPicker(me, ids))
+    if len(vps_ids) > 40:
+        text += f"\n...and {len(vps_ids) - 40} more in the dropdowns."
+    await ctx.send(embed=card("VPS Management", text), view=VPSPicker(me, vps_ids))
 
 @bot.command()
 async def myvps(ctx):
@@ -876,13 +1233,16 @@ async def set_status(ctx, type_: str, *, name: str = ""):
     await ctx.send(embed=card("Status Updated", f"{type_.lower()} {name[:100]}", 0x2ECC71))
 
 def help_pages(uid):
-    pages = {"👤 User Commands": ["manage [number] - Control your VPS", "myvps - List your VPS",
-                               f"deploy - Get a free {FREE_RAM} GB VPS"],
+    pages = {"👤 User Commands": ["manage [number] - Control your VPS", "manage <user> <vps> gpu|cpu - Change GPU/CPU name",
+                               "myvps - List your VPS", f"deploy - Get a free {FREE_RAM} GB VPS"],
              "🤖 Bot Control": ["help - This menu", "ping - Bot latency", "uptime - Host uptime",
                                "prefix - Show prefix"]}
     if is_admin(uid):
         pages["🛡️ Admin Commands"] = [
-            "create <ramGB> <cpu> <diskGB> @user - Create VPS", "manage @user - Manage a user's VPS",
+            "create <ramGB> <cpu> <diskGB> @user - Create VPS with exact specs",
+            "manage @user - Manage a user's VPS",
+            "manage @user <vps> gpu - Set the GPU the VPS reports",
+            "manage @user <vps> cpu - Set the CPU the VPS reports",
             "delete-vps @user <number> [reason] - Delete VPS", "vps-list - All VPS and their status", "node - Node info",
             "admins - List admins",
             "set-prefix <prefix> - Change prefix", "set-status <type> <name> - Bot status (or: set-status auto)"]
